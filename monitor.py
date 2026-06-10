@@ -55,8 +55,10 @@ def get_notificaciones():
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es-CO,es;q=0.9",
     }
+    import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     try:
-        res = requests.get(URL_ANM, headers=headers, timeout=30)
+        res = requests.get(URL_ANM, headers=headers, timeout=30, verify=False)
         res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
         
