@@ -1,4 +1,5 @@
 import requests
+import urllib3
 from bs4 import BeautifulSoup
 import smtplib
 from email.mime.multipart import MIMEMultipart
@@ -8,6 +9,8 @@ import os
 import hashlib
 from datetime import datetime
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 # ══════════════════════════════════════════════════
 # CONFIGURACIÓN
 # ══════════════════════════════════════════════════
@@ -15,7 +18,7 @@ URL_ANM = "https://www.anm.gov.co/notificaciones-por-avisos"
 
 TITULOS = [
     "H6002005-101",
-    "H6002005-102", 
+    "H6002005-102",
     "HHII-12-101",
     "HHII-12-102",
     "H5814005-101",
@@ -30,11 +33,10 @@ TITULOS = [
 EMAIL_FROM = os.environ.get("GMAIL_USER", "alertas.colombianmint@gmail.com")
 EMAIL_PASS = os.environ.get("GMAIL_PASS", "")
 EMAIL_TO   = "formalizacion@colombianmint.com"
-
 SEEN_FILE  = "seen_notifications.json"
 
 # ══════════════════════════════════════════════════
-# CARGAR NOTIFICACIONES YA VISTAS
+# CARGAR / GUARDAR NOTIFICACIONES VISTAS
 # ══════════════════════════════════════════════════
 def load_seen():
     if os.path.exists(SEEN_FILE):
@@ -55,16 +57,12 @@ def get_notificaciones():
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es-CO,es;q=0.9",
     }
-    import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     try:
         res = requests.get(URL_ANM, headers=headers, timeout=30, verify=False)
         res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
-        
+
         notificaciones = []
-        
-        # Buscar en tablas
         tablas = soup.find_all("table")
         for tabla in tablas:
             filas = tabla.find_all("tr")
@@ -73,19 +71,17 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
                 texto_fila = " | ".join([c.get_text(strip=True) for c in celdas])
                 if texto_fila.strip():
                     notificaciones.append(texto_fila)
-        
-        # Si no hay tablas, buscar en listas o divs
+
         if not notificaciones:
             items = soup.find_all(["li", "div", "p"])
             for item in items:
                 texto = item.get_text(strip=True)
                 if len(texto) > 20:
                     notificaciones.append(texto)
-        
-        # También guardar el texto completo para búsqueda
+
         texto_completo = soup.get_text(separator="\n")
         return notificaciones, texto_completo
-        
+
     except Exception as e:
         print(f"Error al consultar ANM: {e}")
         return [], ""
@@ -95,34 +91,21 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # ══════════════════════════════════════════════════
 def buscar_titulos(notificaciones, texto_completo):
     encontrados = []
-    
     for titulo in TITULOS:
         titulo_upper = titulo.upper()
-        # Buscar en cada notificación
         for notif in notificaciones:
             if titulo_upper in notif.upper():
                 uid = hashlib.md5((titulo + notif).encode()).hexdigest()
-                encontrados.append({
-                    "titulo": titulo,
-                    "detalle": notif,
-                    "uid": uid
-                })
-        
-        # También buscar en texto completo
+                encontrados.append({"titulo": titulo, "detalle": notif, "uid": uid})
+
         if titulo_upper in texto_completo.upper():
             lineas = texto_completo.split("\n")
             for i, linea in enumerate(lineas):
                 if titulo_upper in linea.upper() and linea.strip():
                     contexto = "\n".join(lineas[max(0,i-1):i+3])
                     uid = hashlib.md5((titulo + contexto).encode()).hexdigest()
-                    # Evitar duplicados
                     if not any(e["uid"] == uid for e in encontrados):
-                        encontrados.append({
-                            "titulo": titulo,
-                            "detalle": contexto.strip(),
-                            "uid": uid
-                        })
-    
+                        encontrados.append({"titulo": titulo, "detalle": contexto.strip(), "uid": uid})
     return encontrados
 
 # ══════════════════════════════════════════════════
@@ -132,10 +115,8 @@ def enviar_correo(nuevas):
     if not EMAIL_PASS:
         print("ERROR: GMAIL_PASS no configurado")
         return False
-    
+
     fecha = datetime.now().strftime("%d/%m/%Y %H:%M")
-    
-    # HTML del correo
     items_html = ""
     for n in nuevas:
         items_html += f"""
@@ -143,7 +124,7 @@ def enviar_correo(nuevas):
           <div style="font-size:16px;font-weight:700;color:#5c4a2a;">📋 {n['titulo']}</div>
           <div style="font-size:13px;color:#444;margin-top:6px;line-height:1.6;">{n['detalle']}</div>
         </div>"""
-    
+
     html = f"""
     <html><body style="font-family:Segoe UI,sans-serif;background:#f2f0eb;padding:20px;">
       <div style="max-width:600px;margin:0 auto;background:white;border-radius:12px;overflow:hidden;box-shadow:0 4px 12px rgba(0,0,0,0.1);">
@@ -163,22 +144,20 @@ def enviar_correo(nuevas):
           </div>
         </div>
         <div style="background:#f8f9fa;padding:12px 24px;font-size:11px;color:#7a7570;">
-          Este correo fue enviado automáticamente por el Monitor ANM · Colombian Mint
+          Enviado automáticamente por Monitor ANM · Colombian Mint
         </div>
       </div>
     </body></html>"""
-    
+
     try:
         msg = MIMEMultipart("alternative")
         msg["Subject"] = f"⚠️ ANM — {len(nuevas)} nueva(s) notificación(es) para tus títulos"
         msg["From"]    = f"Monitor ANM <{EMAIL_FROM}>"
         msg["To"]      = EMAIL_TO
         msg.attach(MIMEText(html, "html"))
-        
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
             server.login(EMAIL_FROM, EMAIL_PASS)
             server.sendmail(EMAIL_FROM, EMAIL_TO, msg.as_string())
-        
         print(f"✅ Correo enviado a {EMAIL_TO}")
         return True
     except Exception as e:
@@ -190,29 +169,24 @@ def enviar_correo(nuevas):
 # ══════════════════════════════════════════════════
 def main():
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M')}] Consultando ANM...")
-    
     seen = load_seen()
     notificaciones, texto_completo = get_notificaciones()
-    
+
     if not notificaciones and not texto_completo:
         print("No se pudo obtener datos de la ANM")
         return
-    
+
     print(f"Página obtenida — {len(notificaciones)} elementos encontrados")
-    
     encontrados = buscar_titulos(notificaciones, texto_completo)
-    print(f"Títulos encontrados en página: {len(encontrados)}")
-    
-    # Filtrar solo los nuevos (no vistos antes)
+    print(f"Títulos encontrados: {len(encontrados)}")
+
     nuevos = [e for e in encontrados if e["uid"] not in seen]
-    
+
     if nuevos:
-        print(f"🔔 {len(nuevos)} notificación(es) nueva(s):")
+        print(f"🔔 {len(nuevos)} notificación(es) nueva(s)")
         for n in nuevos:
-            print(f"  - {n['titulo']}: {n['detalle'][:80]}...")
-        
+            print(f"  - {n['titulo']}: {n['detalle'][:80]}")
         if enviar_correo(nuevos):
-            # Marcar como vistos
             for n in nuevos:
                 seen.add(n["uid"])
             save_seen(seen)
