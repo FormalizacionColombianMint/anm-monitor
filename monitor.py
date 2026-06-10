@@ -1,7 +1,8 @@
 import requests
 import urllib3
-import pdfplumber
+import fitz  # pymupdf — extrae texto Y enlaces reales del PDF
 import smtplib
+import sys
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
@@ -17,7 +18,8 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # ══════════════════════════════════════════════════
 # CONFIGURACIÓN
 # ══════════════════════════════════════════════════
-URL_ANM  = "https://www.anm.gov.co/notificaciones-por-avisos"
+URL_ANM   = "https://www.anm.gov.co/notificaciones-por-avisos"
+BASE_ANM  = "https://www.anm.gov.co"
 BLOB_BASE = "https://saportalanm.blob.core.windows.net/public-files"
 
 TITULOS = [
@@ -31,7 +33,7 @@ TITULOS = [
     "SF_38",
     "SF_23",
     "SF_157",
-    "SF_271"
+    "SF_271",
 ]
 
 EMAIL_FROM = os.environ.get("GMAIL_USER", "alertas.colombianmint@gmail.com")
@@ -46,7 +48,7 @@ HEADERS = {
 }
 
 # ══════════════════════════════════════════════════
-# SEEN
+# SEEN — evitar reenviar notificaciones ya procesadas
 # ══════════════════════════════════════════════════
 def load_seen():
     if os.path.exists(SEEN_FILE):
@@ -59,13 +61,12 @@ def save_seen(seen):
         json.dump(list(seen), f)
 
 # ══════════════════════════════════════════════════
-# PASO 1 — Página ANM: obtener filas con URL al PDF de estado
+# PASO 1 — Página principal ANM
+# Obtiene filas de la tabla con:
+#   - texto completo de la fila
+#   - url_estado_pdf: enlace al PDF de estado (ícono rojo)
 # ══════════════════════════════════════════════════
 def get_filas_anm():
-    """
-    Retorna lista de dicts:
-      { "texto": "...", "url_estado_pdf": "https://saportalanm...tablas/ESTADO_033.pdf" }
-    """
     try:
         res = requests.get(URL_ANM, headers=HEADERS, timeout=30, verify=False)
         res.raise_for_status()
@@ -75,84 +76,198 @@ def get_filas_anm():
         for tabla in soup.find_all("table"):
             for tr in tabla.find_all("tr"):
                 celdas = tr.find_all(["td", "th"])
+                if not celdas:
+                    continue
                 texto = " | ".join(c.get_text(strip=True) for c in celdas)
                 if not texto.strip():
                     continue
 
-                url_pdf = None
-                # Buscar enlace al PDF de estado (blob storage / tablas)
+                # Buscar el enlace al PDF de estado en cualquier celda de la fila
+                url_estado_pdf = None
                 for a in tr.find_all("a", href=True):
-                    href = a["href"]
+                    href = a["href"].strip()
+                    if not href:
+                        continue
                     if not href.startswith("http"):
-                        href = "https://www.anm.gov.co" + href
-                    # El ícono PDF lleva a blob con tablas o directamente al PDF
-                    if "blob" in href or ".pdf" in href.lower() or "saportalanm" in href:
-                        url_pdf = href
-                        break
-                    # A veces es una URL relativa de nodo Drupal que redirige
-                    if "/notificaciones" in href or "aviso" in href.lower():
-                        url_pdf = href
+                        href = BASE_ANM + href
+                    # El ícono PDF lleva al blob de tablas o a un nodo Drupal
+                    if ("saportalanm" in href or "blob" in href or
+                            ".pdf" in href.lower() or
+                            "/notificacion" in href.lower() or
+                            "aviso" in href.lower()):
+                        url_estado_pdf = href
                         break
 
-                filas.append({"texto": texto, "url_estado_pdf": url_pdf})
+                filas.append({"texto": texto, "url_estado_pdf": url_estado_pdf})
 
         print(f"  Filas obtenidas de ANM: {len(filas)}")
         return filas
 
     except Exception as e:
-        print(f"Error consultando ANM: {e}")
+        print(f"  ERROR consultando ANM: {e}")
         return []
 
 # ══════════════════════════════════════════════════
-# PASO 2 — Descargar PDF de estado y extraer tabla
-# Retorna lista de dicts por fila del PDF:
-#   { expediente, titular, dependencia, numero_auto, fecha_auto, url_auto_pdf }
+# PASO 1b — Si url_estado_pdf es un nodo Drupal (no directo al PDF),
+# seguir la redirección/página para encontrar el PDF real
+# ══════════════════════════════════════════════════
+def resolver_url_pdf_estado(url):
+    """
+    Si la URL ya apunta a un .pdf en blob storage, la devuelve tal cual.
+    Si es una página HTML intermedia, la descarga y busca el enlace al PDF.
+    """
+    if ".pdf" in url.lower() and "saportalanm" in url:
+        return url  # ya es directa
+
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=30, verify=False,
+                           allow_redirects=True)
+        res.raise_for_status()
+        content_type = res.headers.get("Content-Type", "")
+
+        # Si la respuesta ya es un PDF
+        if "pdf" in content_type.lower():
+            return url
+
+        # Si es HTML, buscar el enlace al PDF dentro
+        soup = BeautifulSoup(res.text, "html.parser")
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            if not href.startswith("http"):
+                href = BASE_ANM + href
+            if "saportalanm" in href and ".pdf" in href.lower():
+                return href
+            if "file_notificaciones_por_avisos_tablas" in href:
+                return href
+
+        print(f"  AVISO: No se encontró PDF en página intermedia {url}")
+        return None
+
+    except Exception as e:
+        print(f"  ERROR resolviendo URL intermedia {url}: {e}")
+        return None
+
+# ══════════════════════════════════════════════════
+# PASO 2 — Descargar PDF de estado y extraer tabla CON enlaces reales
+# Usa pymupdf para obtener tanto el texto como los hiperlinks de cada celda
 # ══════════════════════════════════════════════════
 def parsear_pdf_estado(url_estado_pdf):
+    """
+    Retorna (lista_filas, pdf_bytes) donde cada fila es:
+    {
+      expediente, titular, dependencia, num_auto,
+      fecha_auto, enlace_txt, url_auto
+    }
+    url_auto es el enlace REAL extraído del PDF (no construido).
+    """
     try:
         res = requests.get(url_estado_pdf, headers=HEADERS, timeout=60, verify=False)
         res.raise_for_status()
-        pdf_bytes = io.BytesIO(res.content)
+        pdf_bytes = res.content
 
-        filas_pdf = []
-        with pdfplumber.open(pdf_bytes) as pdf:
-            for page in pdf.pages:
-                tablas = page.extract_tables()
-                for tabla in tablas:
-                    for fila in tabla:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        filas_resultado = []
+
+        for page in doc:
+            # Extraer todos los enlaces de la página con su rectángulo y URI
+            links = page.get_links()  # lista de dicts con 'uri' y 'from' (rect)
+            uri_map = []  # [(rect, uri), ...]
+            for link in links:
+                if link.get("uri"):
+                    uri_map.append((fitz.Rect(link["from"]), link["uri"]))
+
+            # Extraer tabla como bloques de texto con posición
+            # Usamos el método de tabla de pymupdf (disponible desde v1.23)
+            try:
+                tabs = page.find_tables()
+                for tab in tabs:
+                    tabla = tab.extract()
+                    # tab.cells contiene las celdas con su rect para cruzar con links
+                    for i, fila in enumerate(tabla):
                         if not fila or not fila[0]:
                             continue
-                        # Columnas esperadas: EXPEDIENTE | TITULARES | DEPENDENCIA | NÚMERO AUTO | FECHA AUTO | ENLACE
-                        expediente = (fila[0] or "").strip()
-                        titular    = (fila[1] or "").strip() if len(fila) > 1 else ""
-                        dependencia= (fila[2] or "").strip() if len(fila) > 2 else ""
-                        num_auto   = (fila[3] or "").strip() if len(fila) > 3 else ""
-                        fecha_auto = (fila[4] or "").strip() if len(fila) > 4 else ""
-                        enlace_txt = (fila[5] or "").strip() if len(fila) > 5 else ""
 
-                        # Construir URL del auto PDF desde el texto del enlace
-                        # Ej: "GCMD-44_2026" → blob/.../doc_documentos_anm/GCMD-44_2026.pdf
+                        expediente  = (fila[0] or "").strip()
+                        titular     = (fila[1] or "").strip() if len(fila) > 1 else ""
+                        dependencia = (fila[2] or "").strip() if len(fila) > 2 else ""
+                        num_auto    = (fila[3] or "").strip() if len(fila) > 3 else ""
+                        fecha_auto  = (fila[4] or "").strip() if len(fila) > 4 else ""
+                        enlace_txt  = (fila[5] or "").strip() if len(fila) > 5 else ""
+
+                        # Saltar encabezados
+                        if expediente.upper() in ("EXPEDIENTE", "") or \
+                           "ENLACE" in expediente.upper():
+                            continue
+
+                        # Buscar el enlace real que corresponde a la celda del enlace (col 5)
                         url_auto = None
-                        if enlace_txt and enlace_txt.upper() not in ("ENLACE PARA DESCARGAR AUTO -E INFORME SI APLICA-*", ""):
-                            nombre_archivo = enlace_txt.strip().replace(" ", "_")
-                            if not nombre_archivo.lower().endswith(".pdf"):
-                                nombre_archivo += ".pdf"
-                            url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre_archivo}"
+                        if tab.cells and i < len(tab.cells):
+                            try:
+                                # Obtener rect de la celda de enlace (columna 5)
+                                celda_rect = tab.cells[i][5] if len(tab.cells[i]) > 5 else None
+                                if celda_rect:
+                                    celda_fitz = fitz.Rect(celda_rect)
+                                    for (link_rect, uri) in uri_map:
+                                        # Si el link está dentro del rect de la celda
+                                        if celda_fitz.intersects(link_rect):
+                                            url_auto = uri
+                                            break
+                            except Exception:
+                                pass
 
-                        filas_pdf.append({
-                            "expediente": expediente,
-                            "titular":    titular,
-                            "dependencia":dependencia,
-                            "num_auto":   num_auto,
-                            "fecha_auto": fecha_auto,
-                            "enlace_txt": enlace_txt,
-                            "url_auto":   url_auto,
+                        # Fallback: buscar por enlace_txt entre todos los links de la página
+                        if not url_auto and enlace_txt:
+                            for (_, uri) in uri_map:
+                                if enlace_txt.replace(" ", "_") in uri or \
+                                   enlace_txt.replace(" ", "%20") in uri:
+                                    url_auto = uri
+                                    break
+
+                        # Último fallback: construir URL por patrón conocido
+                        if not url_auto and enlace_txt and \
+                           enlace_txt.upper() not in ("ENLACE PARA DESCARGAR AUTO -E INFORME SI APLICA-*", ""):
+                            nombre = enlace_txt.strip().replace(" ", "_")
+                            if not nombre.lower().endswith(".pdf"):
+                                nombre += ".pdf"
+                            url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
+                            print(f"    AVISO: URL construida por patrón para {enlace_txt} (no se encontró link real)")
+
+                        filas_resultado.append({
+                            "expediente":  expediente,
+                            "titular":     titular,
+                            "dependencia": dependencia,
+                            "num_auto":    num_auto,
+                            "fecha_auto":  fecha_auto,
+                            "enlace_txt":  enlace_txt,
+                            "url_auto":    url_auto,
                         })
 
-        return filas_pdf, res.content  # también devolvemos el PDF de estado
+            except Exception as e:
+                print(f"  AVISO: find_tables falló en página {page.number}: {e} — intentando extracción por texto")
+                # Fallback: extraer texto plano y parsear manualmente
+                texto = page.get_text("text")
+                for linea in texto.split("\n"):
+                    linea = linea.strip()
+                    if not linea:
+                        continue
+                    partes = [p.strip() for p in linea.split("|")]
+                    if len(partes) >= 5:
+                        filas_resultado.append({
+                            "expediente":  partes[0],
+                            "titular":     partes[1] if len(partes) > 1 else "",
+                            "dependencia": partes[2] if len(partes) > 2 else "",
+                            "num_auto":    partes[3] if len(partes) > 3 else "",
+                            "fecha_auto":  partes[4] if len(partes) > 4 else "",
+                            "enlace_txt":  partes[5] if len(partes) > 5 else "",
+                            "url_auto":    None,
+                        })
+
+        doc.close()
+        print(f"  Filas extraídas del PDF de estado: {len(filas_resultado)}")
+        return filas_resultado, pdf_bytes
 
     except Exception as e:
-        print(f"  Error parseando PDF de estado {url_estado_pdf}: {e}")
+        print(f"  ERROR parseando PDF de estado {url_estado_pdf}: {e}")
         return [], None
 
 # ══════════════════════════════════════════════════
@@ -160,75 +275,101 @@ def parsear_pdf_estado(url_estado_pdf):
 # ══════════════════════════════════════════════════
 def descargar_auto_pdf(url_auto, titulo, num_auto):
     if not url_auto:
+        print(f"    AVISO: Sin URL de auto para {titulo}")
         return None, None
     try:
         res = requests.get(url_auto, headers=HEADERS, timeout=60, verify=False)
         res.raise_for_status()
+        content_type = res.headers.get("Content-Type", "")
+        if "pdf" not in content_type.lower() and not url_auto.lower().endswith(".pdf"):
+            print(f"    AVISO: Respuesta de auto no parece PDF (Content-Type: {content_type})")
+            return None, None
         fecha = datetime.now().strftime("%Y%m%d")
         nombre = f"ANM_{titulo.replace('/', '-')}_{num_auto}_{fecha}.pdf"
         print(f"    ✅ Auto descargado: {nombre} ({len(res.content):,} bytes)")
         return res.content, nombre
     except Exception as e:
-        print(f"    ⚠ Error descargando auto {url_auto}: {e}")
+        print(f"    ERROR descargando auto {url_auto}: {e}")
         return None, None
 
 # ══════════════════════════════════════════════════
-# BUSCAR TÍTULOS — flujo completo de 3 pasos
+# FLUJO COMPLETO — 3 pasos integrados
 # ══════════════════════════════════════════════════
 def buscar_titulos_completo():
     """
-    Retorna lista de hallazgos:
-    {
-      uid, titulo, titular, dependencia, num_auto, fecha_auto,
-      url_estado_pdf, url_auto, pdf_estado_bytes, pdf_auto_bytes, pdf_auto_nombre
-    }
+    Retorna lista de hallazgos nuevos con todos sus datos y PDFs.
     """
     filas_anm = get_filas_anm()
+    if not filas_anm:
+        print("  ERROR: No se obtuvieron filas de la ANM")
+        return []
+
     hallazgos = []
-    pdfs_estado_procesados = set()  # evitar reprocesar el mismo PDF de estado
+    pdfs_estado_procesados = {}  # url_estado → filas_pdf ya procesadas
 
     for fila in filas_anm:
         texto_fila = fila["texto"].upper()
 
-        # ¿Alguno de nuestros títulos aparece en esta fila?
+        # ¿Alguno de nuestros títulos aparece en el texto de esta fila?
         titulos_en_fila = [t for t in TITULOS if t.upper() in texto_fila]
         if not titulos_en_fila:
             continue
 
+        print(f"  🔍 Título(s) encontrado(s) en fila: {titulos_en_fila}")
+
         url_estado = fila.get("url_estado_pdf")
+
+        # Sin URL de estado — registrar con datos mínimos
         if not url_estado:
-            # Sin URL: registrar solo con texto de la fila
+            print(f"  AVISO: Fila con título pero sin URL de estado PDF")
             for titulo in titulos_en_fila:
                 uid = hashlib.md5((titulo + fila["texto"]).encode()).hexdigest()
                 hallazgos.append({
                     "uid": uid, "titulo": titulo,
                     "titular": "", "dependencia": "", "num_auto": "",
                     "fecha_auto": "", "url_estado_pdf": None,
-                    "url_auto": None, "pdf_estado_bytes": None,
-                    "pdf_auto_bytes": None, "pdf_auto_nombre": None,
+                    "url_auto": None, "pdf_auto_bytes": None,
+                    "pdf_auto_nombre": None,
                     "detalle_raw": fila["texto"]
                 })
             continue
 
-        # Evitar descargar el mismo PDF de estado varias veces
-        if url_estado in pdfs_estado_procesados:
+        # Resolver URL si es página intermedia Drupal
+        url_estado_real = resolver_url_pdf_estado(url_estado)
+        if not url_estado_real:
+            print(f"  AVISO: No se pudo resolver URL de estado para {titulos_en_fila}")
             continue
-        pdfs_estado_procesados.add(url_estado)
 
-        print(f"  → PDF de estado: {url_estado}")
-        filas_pdf, pdf_estado_bytes = parsear_pdf_estado(url_estado)
+        # Procesar PDF de estado (cachear para no descargarlo varias veces)
+        if url_estado_real not in pdfs_estado_procesados:
+            filas_pdf, _ = parsear_pdf_estado(url_estado_real)
+            pdfs_estado_procesados[url_estado_real] = filas_pdf
+        else:
+            filas_pdf = pdfs_estado_procesados[url_estado_real]
 
+        if not filas_pdf:
+            print(f"  AVISO: PDF de estado vacío o no parseable: {url_estado_real}")
+            continue
+
+        # Buscar nuestros títulos dentro del PDF de estado
         for fila_pdf in filas_pdf:
-            expediente = fila_pdf["expediente"].upper()
+            expediente = fila_pdf["expediente"].upper().strip()
+            if not expediente:
+                continue
+
             titulos_match = [t for t in TITULOS if t.upper() == expediente]
+            # Coincidencia parcial como respaldo
             if not titulos_match:
-                # También buscar coincidencia parcial (por si hay variaciones)
-                titulos_match = [t for t in TITULOS if t.upper() in expediente or expediente in t.upper()]
+                titulos_match = [t for t in TITULOS
+                                 if t.upper() in expediente or expediente in t.upper()]
             if not titulos_match:
                 continue
 
             for titulo in titulos_match:
-                uid = hashlib.md5((titulo + fila_pdf["num_auto"] + fila_pdf["fecha_auto"]).encode()).hexdigest()
+                # UID basado en título + número de auto + fecha (estable entre corridas)
+                uid = hashlib.md5(
+                    (titulo + fila_pdf["num_auto"] + fila_pdf["fecha_auto"]).encode()
+                ).hexdigest()
 
                 # Paso 3: descargar PDF del auto
                 pdf_auto_bytes, pdf_auto_nombre = descargar_auto_pdf(
@@ -243,9 +384,8 @@ def buscar_titulos_completo():
                     "num_auto":        fila_pdf["num_auto"],
                     "fecha_auto":      fila_pdf["fecha_auto"],
                     "enlace_txt":      fila_pdf["enlace_txt"],
-                    "url_estado_pdf":  url_estado,
+                    "url_estado_pdf":  url_estado_real,
                     "url_auto":        fila_pdf["url_auto"],
-                    "pdf_estado_bytes":pdf_estado_bytes,
                     "pdf_auto_bytes":  pdf_auto_bytes,
                     "pdf_auto_nombre": pdf_auto_nombre,
                     "detalle_raw":     f"{fila_pdf['dependencia']} · Auto {fila_pdf['num_auto']} · {fila_pdf['fecha_auto']}"
@@ -254,42 +394,40 @@ def buscar_titulos_completo():
     return hallazgos
 
 # ══════════════════════════════════════════════════
-# ENVIAR CORREO
+# ENVIAR CORREO CON PDF(s) ADJUNTOS
 # ══════════════════════════════════════════════════
 def enviar_correo(nuevos):
     if not EMAIL_PASS:
-        print("ERROR: GMAIL_PASS no configurado")
+        print("ERROR: GMAIL_PASS no configurado en secrets")
         return False
 
     fecha = datetime.now().strftime("%d/%m/%Y %H:%M")
-    adjuntos = []  # (nombre, bytes)
+    adjuntos = [(n["pdf_auto_nombre"], n["pdf_auto_bytes"])
+                for n in nuevos
+                if n.get("pdf_auto_bytes") and n.get("pdf_auto_nombre")]
 
     items_html = ""
     for n in nuevos:
-        # Adjuntar PDF del auto (el más importante)
-        if n.get("pdf_auto_bytes") and n.get("pdf_auto_nombre"):
-            adjuntos.append((n["pdf_auto_nombre"], n["pdf_auto_bytes"]))
+        if n.get("pdf_auto_nombre"):
             badge = f'<span style="background:#2e7d32;color:white;font-size:11px;padding:2px 8px;border-radius:10px;margin-left:8px;">📎 {n["pdf_auto_nombre"]}</span>'
         elif n.get("url_auto"):
             badge = '<span style="background:#e65100;color:white;font-size:11px;padding:2px 8px;border-radius:10px;margin-left:8px;">⚠ PDF no descargado</span>'
         else:
             badge = '<span style="background:#757575;color:white;font-size:11px;padding:2px 8px;border-radius:10px;margin-left:8px;">Sin enlace PDF</span>'
 
-        link_estado = ""
-        if n.get("url_estado_pdf"):
-            link_estado = f'<a href="{n["url_estado_pdf"]}" style="font-size:12px;color:#5c4a2a;margin-right:12px;">Ver estado →</a>'
-        link_auto = ""
-        if n.get("url_auto"):
-            link_auto = f'<a href="{n["url_auto"]}" style="font-size:12px;color:#5c4a2a;">Descargar auto →</a>'
+        link_estado = (f'<a href="{n["url_estado_pdf"]}" style="font-size:12px;color:#5c4a2a;margin-right:12px;">Ver estado →</a>'
+                       if n.get("url_estado_pdf") else "")
+        link_auto   = (f'<a href="{n["url_auto"]}" style="font-size:12px;color:#5c4a2a;">Descargar auto →</a>'
+                       if n.get("url_auto") else "")
 
         items_html += f"""
         <div style="background:#f8f9fa;border-left:4px solid #c9a227;border-radius:4px;padding:12px 16px;margin-bottom:12px;">
           <div style="font-size:16px;font-weight:700;color:#5c4a2a;">📋 {n['titulo']}{badge}</div>
           <table style="margin-top:8px;font-size:13px;color:#444;border-collapse:collapse;">
-            <tr><td style="padding:2px 12px 2px 0;color:#888;">Titular</td><td>{n.get('titular','—')}</td></tr>
-            <tr><td style="padding:2px 12px 2px 0;color:#888;">Dependencia</td><td>{n.get('dependencia','—')}</td></tr>
-            <tr><td style="padding:2px 12px 2px 0;color:#888;">Auto No.</td><td>{n.get('num_auto','—')}</td></tr>
-            <tr><td style="padding:2px 12px 2px 0;color:#888;">Fecha</td><td>{n.get('fecha_auto','—')}</td></tr>
+            <tr><td style="padding:2px 12px 2px 0;color:#888;">Titular</td><td>{n.get('titular') or '—'}</td></tr>
+            <tr><td style="padding:2px 12px 2px 0;color:#888;">Dependencia</td><td>{n.get('dependencia') or '—'}</td></tr>
+            <tr><td style="padding:2px 12px 2px 0;color:#888;">Auto No.</td><td>{n.get('num_auto') or '—'}</td></tr>
+            <tr><td style="padding:2px 12px 2px 0;color:#888;">Fecha</td><td>{n.get('fecha_auto') or '—'}</td></tr>
           </table>
           <div style="margin-top:10px;">{link_estado}{link_auto}</div>
         </div>"""
@@ -343,8 +481,67 @@ def enviar_correo(nuevos):
         return True
 
     except Exception as e:
-        print(f"❌ Error enviando correo: {e}")
+        print(f"ERROR enviando correo: {e}")
         return False
+
+# ══════════════════════════════════════════════════
+# MODO TEST — python monitor.py --test
+# Usa el PDF de estado real de febrero para verificar
+# todo el flujo sin esperar una notificación nueva
+# ══════════════════════════════════════════════════
+def main_test():
+    print(f"[TEST] {datetime.now().strftime('%Y-%m-%d %H:%M')} — Modo prueba")
+
+    # URL real del PDF de estado que vimos con H6002005-101
+    url_estado_test = (
+        "https://saportalanm.blob.core.windows.net/public-files/"
+        "file_notificaciones_por_avisos_tablas/"
+        "ESTADO%2033%20DE%2019%20DE%20FEBRERO%20DE%202026.pdf"
+    )
+
+    print(f"[TEST] Parseando PDF de estado real...")
+    filas_pdf, _ = parsear_pdf_estado(url_estado_test)
+    print(f"[TEST] Filas extraídas: {len(filas_pdf)}")
+
+    hallazgos_test = []
+    for fila_pdf in filas_pdf:
+        expediente = fila_pdf["expediente"].upper().strip()
+        titulos_match = [t for t in TITULOS if t.upper() == expediente]
+        if not titulos_match:
+            titulos_match = [t for t in TITULOS
+                             if t.upper() in expediente or expediente in t.upper()]
+        if not titulos_match:
+            continue
+
+        for titulo in titulos_match:
+            print(f"[TEST] ✅ Título encontrado: {titulo} | Auto {fila_pdf['num_auto']} | URL: {fila_pdf['url_auto']}")
+            pdf_bytes, pdf_nombre = descargar_auto_pdf(
+                fila_pdf["url_auto"], titulo, fila_pdf["num_auto"]
+            )
+            hallazgos_test.append({
+                "uid":             "test-" + titulo,
+                "titulo":          titulo,
+                "titular":         fila_pdf["titular"],
+                "dependencia":     fila_pdf["dependencia"],
+                "num_auto":        fila_pdf["num_auto"],
+                "fecha_auto":      fila_pdf["fecha_auto"],
+                "enlace_txt":      fila_pdf["enlace_txt"],
+                "url_estado_pdf":  url_estado_test,
+                "url_auto":        fila_pdf["url_auto"],
+                "pdf_auto_bytes":  pdf_bytes,
+                "pdf_auto_nombre": pdf_nombre,
+                "detalle_raw":     fila_pdf["dependencia"],
+            })
+
+    if not hallazgos_test:
+        print("[TEST] ⚠ No se encontraron títulos en el PDF de prueba — revisa la URL del estado")
+        return
+
+    print(f"[TEST] Enviando correo con {len(hallazgos_test)} hallazgo(s)...")
+    if enviar_correo(hallazgos_test):
+        print("[TEST] ✅ Correo enviado — revisa formalizacion@colombianmint.com")
+    else:
+        print("[TEST] ❌ Error enviando — revisa GMAIL_USER y GMAIL_PASS en secrets")
 
 # ══════════════════════════════════════════════════
 # MAIN
@@ -370,4 +567,7 @@ def main():
         print("✅ Sin notificaciones nuevas")
 
 if __name__ == "__main__":
-    main()
+    if "--test" in sys.argv:
+        main_test()
+    else:
+        main()
