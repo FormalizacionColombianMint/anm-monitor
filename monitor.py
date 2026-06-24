@@ -73,7 +73,9 @@ def get_filas_anm():
     filas = []
     page = 1
 
-    while True:
+    MAX_PAGES = 5  # Solo leer las primeras 5 páginas (notificaciones recientes)
+
+    while page <= MAX_PAGES:
         url = f"{URL_ANM}?page={page}" if page > 1 else URL_ANM
         try:
             res = requests.get(url, headers=HEADERS, timeout=30, verify=False)
