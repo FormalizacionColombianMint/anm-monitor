@@ -67,45 +67,66 @@ def save_seen(seen):
 #   - url_estado_pdf: enlace al PDF de estado (ícono rojo)
 # ══════════════════════════════════════════════════
 def get_filas_anm():
-    try:
-        res = requests.get(URL_ANM, headers=HEADERS, timeout=30, verify=False)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
+    """
+    Lee TODAS las páginas de la tabla ANM hasta que no haya más resultados.
+    """
+    filas = []
+    page = 1
 
-        filas = []
-        for tabla in soup.find_all("table"):
-            for tr in tabla.find_all("tr"):
-                celdas = tr.find_all(["td", "th"])
-                if not celdas:
-                    continue
-                texto = " | ".join(c.get_text(strip=True) for c in celdas)
-                if not texto.strip():
-                    continue
+    while True:
+        url = f"{URL_ANM}?page={page}" if page > 1 else URL_ANM
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=30, verify=False)
+            res.raise_for_status()
+            soup = BeautifulSoup(res.text, "html.parser")
 
-                # Buscar el enlace al PDF de estado en cualquier celda de la fila
-                url_estado_pdf = None
-                for a in tr.find_all("a", href=True):
-                    href = a["href"].strip()
-                    if not href:
+            filas_pagina = []
+            for tabla in soup.find_all("table"):
+                for tr in tabla.find_all("tr"):
+                    celdas = tr.find_all(["td", "th"])
+                    if not celdas:
                         continue
-                    if not href.startswith("http"):
-                        href = BASE_ANM + href
-                    # El ícono PDF lleva al blob de tablas o a un nodo Drupal
-                    if ("saportalanm" in href or "blob" in href or
-                            ".pdf" in href.lower() or
-                            "/notificacion" in href.lower() or
-                            "aviso" in href.lower()):
-                        url_estado_pdf = href
-                        break
+                    texto = " | ".join(c.get_text(strip=True) for c in celdas)
+                    if not texto.strip():
+                        continue
 
-                filas.append({"texto": texto, "url_estado_pdf": url_estado_pdf})
+                    url_estado_pdf = None
+                    for a in tr.find_all("a", href=True):
+                        href = a["href"].strip()
+                        if not href:
+                            continue
+                        if not href.startswith("http"):
+                            href = BASE_ANM + href
+                        if ("saportalanm" in href or "blob" in href or
+                                ".pdf" in href.lower() or
+                                "/notificacion" in href.lower() or
+                                "aviso" in href.lower()):
+                            url_estado_pdf = href
+                            break
 
-        print(f"  Filas obtenidas de ANM: {len(filas)}")
-        return filas
+                    filas_pagina.append({"texto": texto, "url_estado_pdf": url_estado_pdf})
 
-    except Exception as e:
-        print(f"  ERROR consultando ANM: {e}")
-        return []
+            if not filas_pagina:
+                break
+
+            print(f"  Página {page}: {len(filas_pagina)} filas")
+            filas.extend(filas_pagina)
+
+            # Verificar si hay enlace a página siguiente
+            siguiente = soup.find("a", {"title": "Ir a la página siguiente"}) or \
+                        soup.find("a", rel="next") or \
+                        soup.find("li", class_="pager__item--next")
+            if not siguiente:
+                break
+
+            page += 1
+
+        except Exception as e:
+            print(f"  ERROR consultando ANM página {page}: {e}")
+            break
+
+    print(f"  Total filas obtenidas de ANM: {len(filas)} ({page} página(s))")
+    return filas
 
 # ══════════════════════════════════════════════════
 # PASO 1b — Si url_estado_pdf es un nodo Drupal (no directo al PDF),
