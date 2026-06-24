@@ -253,7 +253,7 @@ def parsear_pdf_estado(url_estado_pdf):
                             if not nombre.lower().endswith(".pdf"):
                                 nombre += ".pdf"
                             url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
-                            print(f"    AVISO: URL construida por patrón para {enlace_txt} (no se encontró link real)")
+                            print(f"    AVISO: URL construida: {url_auto}")
 
                         filas_resultado.append({
                             "expediente":  expediente,
