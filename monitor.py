@@ -198,10 +198,7 @@ def parsear_pdf_estado(url_estado_pdf):
             for link in links:
                 if link.get("uri"):
                     uri_map.append((fitz.Rect(link["from"]), link["uri"]))
-            if uri_map:
-                print(f"  DEBUG página {page.number}: {len(uri_map)} links encontrados, primero: {uri_map[0][1]}")
-            else:
-                print(f"  DEBUG página {page.number}: 0 links encontrados")
+
 
             # Extraer tabla como bloques de texto con posición
             # Usamos el método de tabla de pymupdf (disponible desde v1.23)
@@ -258,7 +255,7 @@ def parsear_pdf_estado(url_estado_pdf):
                             if not nombre.lower().endswith(".pdf"):
                                 nombre += ".pdf"
                             url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
-                            print(f"    AVISO: URL construida: {url_auto}")
+                            print(f"    AVISO: URL construida por patrón para {enlace_txt}")
 
                         filas_resultado.append({
                             "expediente":  expediente,
