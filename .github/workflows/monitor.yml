@@ -25,3 +25,11 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_PASS: ${{ secrets.GMAIL_PASS }}
         run: python monitor.py
+
+      - name: Guardar seen_notifications
+        run: |
+          git config user.name "Monitor ANM"
+          git config user.email "alertas.colombianmint@gmail.com"
+          git add seen_notifications.json || true
+          git diff --staged --quiet || git commit -m "Update seen notifications"
+          git push || true
