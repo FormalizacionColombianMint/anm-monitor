@@ -249,7 +249,7 @@ def parsear_pdf_estado(url_estado_pdf):
                         # Último fallback: construir URL por patrón conocido
                         if not url_auto and enlace_txt and \
                            enlace_txt.upper() not in ("ENLACE PARA DESCARGAR AUTO -E INFORME SI APLICA-*", ""):
-                            nombre = enlace_txt.strip().replace(" ", "_")
+                            nombre = enlace_txt.strip().replace(" ", "_").strip("_")
                             if not nombre.lower().endswith(".pdf"):
                                 nombre += ".pdf"
                             url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
