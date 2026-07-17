@@ -35,6 +35,8 @@ TITULOS = [
     "SF_157",
     "SF_271",
     "HJID-01-101",
+    "IHF-08411-001",
+    "KEI-08031-001",
 ]
 
 EMAIL_FROM = os.environ.get("GMAIL_USER", "alertas.colombianmint@gmail.com")
