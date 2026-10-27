@@ -200,123 +200,154 @@ def resolver_url_pdf_estado(url):
 # PASO 2 — Descargar PDF de estado y extraer tabla CON enlaces reales
 # Usa pymupdf para obtener tanto el texto como los hiperlinks de cada celda
 # ══════════════════════════════════════════════════
+# Orden de columnas de los estados de Bogotá (GCMD); se usa solo si no hay encabezado legible
+MAPA_COLUMNAS_DEFECTO = {"expediente": 0, "titular": 1, "dependencia": 2,
+                         "num_auto": 3, "fecha": 4, "enlace": 5}
+
+def _norm(texto):
+    """Quita saltos de línea y espacios raros de una celda."""
+    return re.sub(r"\s+", " ", (texto or "").replace("\xa0", " ")).strip()
+
+def _mapear_columnas(fila):
+    """
+    Si la fila es un encabezado (tiene EXPEDIENTE y ENLACE) devuelve {campo: índice}.
+    Así se leen bien los estados de Bogotá (GCMD), Medellín (PARME) y otros formatos.
+    """
+    textos = [_norm(c).upper() for c in fila]
+    if not (any("EXPEDIENTE" in t for t in textos) and any("ENLACE" in t for t in textos)):
+        return None
+    mapa = {}
+    for i, t in enumerate(textos):
+        if "ENLACE" in t:
+            mapa["enlace"] = i
+        elif "EXPEDIENTE" in t:
+            mapa["expediente"] = i
+        elif "TITULAR" in t:
+            mapa["titular"] = i
+        elif "FECHA" in t:
+            mapa["fecha"] = i
+        elif "NUMERO" in t or "NÚMERO" in t or t.startswith("ACTO"):
+            mapa["num_auto"] = i
+        elif "DEPENDENCIA" in t:
+            mapa["dependencia"] = i
+        elif "TIPO" in t:
+            mapa.setdefault("dependencia", i)
+    return mapa if "expediente" in mapa and "enlace" in mapa else None
+
+def _celda(fila, mapa, campo):
+    idx = mapa.get(campo)
+    if idx is None or idx >= len(fila):
+        return ""
+    return _norm(fila[idx])
+
+def _uri_en_celda(rect, uri_map):
+    """Devuelve el hiperlink REAL cuyo centro cae dentro de la celda."""
+    if not rect:
+        return None
+    r = fitz.Rect(rect)
+    for lr, uri in uri_map:
+        cx, cy = (lr.x0 + lr.x1) / 2, (lr.y0 + lr.y1) / 2
+        if r.x0 <= cx <= r.x1 and r.y0 <= cy <= r.y1:
+            return uri
+    return None
+
+def extraer_filas_estado(pdf_bytes):
+    """
+    Lee un PDF de estado y devuelve una lista de filas:
+    { expediente, titular, dependencia, num_auto, fecha_auto, enlace_txt, url_auto }
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    filas_resultado = []
+    mapa = dict(MAPA_COLUMNAS_DEFECTO)   # se actualiza al encontrar un encabezado
+
+    try:
+        for page in doc:
+            # Hiperlinks reales de la página con su posición
+            uri_map = [(fitz.Rect(l["from"]), l["uri"]) for l in page.get_links() if l.get("uri")]
+
+            try:
+                tablas = page.find_tables().tables
+            except Exception as e:
+                print(f"  AVISO: find_tables falló en página {page.number}: {e}")
+                continue
+
+            for tab in tablas:
+                datos = tab.extract()   # solo como respaldo: pierde espacios y guiones en algunos PDFs
+                for i, fila_extract in enumerate(datos):
+                    if not fila_extract:
+                        continue
+
+                    # Leer el texto de cada celda por su posición (conserva espacios y guiones)
+                    try:
+                        rects = tab.rows[i].cells
+                    except Exception:
+                        rects = []
+                    fila = []
+                    for j, texto_extract in enumerate(fila_extract):
+                        rect = rects[j] if j < len(rects) else None
+                        if rect:
+                            fila.append(page.get_text("text", clip=fitz.Rect(rect) + (1, 1, -1, -1)))
+                        else:
+                            fila.append(texto_extract or "")
+
+                    # ¿Es un encabezado? Entonces ubicar las columnas y seguir
+                    nuevo_mapa = _mapear_columnas(fila)
+                    if nuevo_mapa:
+                        mapa = nuevo_mapa
+                        continue
+
+                    expediente = _celda(fila, mapa, "expediente")
+                    if not expediente:
+                        continue
+                    enlace_txt = _celda(fila, mapa, "enlace")
+
+                    # 1) Hiperlink real dentro de la celda del enlace
+                    url_auto = None
+                    try:
+                        idx = mapa.get("enlace")
+                        if idx is not None:
+                            url_auto = _uri_en_celda(tab.rows[i].cells[idx], uri_map)
+                    except Exception:
+                        pass
+
+                    # 2) Hiperlink de la página cuyo nombre contiene el texto del enlace
+                    if not url_auto and enlace_txt:
+                        clave = re.sub(r"\s+", "_", enlace_txt)
+                        for _, uri in uri_map:
+                            if clave in uri or clave.replace("_", "%20") in uri:
+                                url_auto = uri
+                                break
+
+                    # 3) Último recurso: construir la URL por patrón
+                    if not url_auto and enlace_txt:
+                        nombre = re.sub(r"\s+", "_", enlace_txt).strip("_")
+                        if not nombre.lower().endswith(".pdf"):
+                            nombre += ".pdf"
+                        url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
+                        print(f"    AVISO: URL construida por patrón para {enlace_txt}")
+
+                    filas_resultado.append({
+                        "expediente":  expediente,
+                        "titular":     _celda(fila, mapa, "titular"),
+                        "dependencia": _celda(fila, mapa, "dependencia"),
+                        "num_auto":    _celda(fila, mapa, "num_auto"),
+                        "fecha_auto":  _celda(fila, mapa, "fecha"),
+                        "enlace_txt":  enlace_txt,
+                        "url_auto":    url_auto,
+                    })
+    finally:
+        doc.close()
+
+    return filas_resultado
+
 def parsear_pdf_estado(url_estado_pdf):
-    """
-    Retorna (lista_filas, pdf_bytes) donde cada fila es:
-    {
-      expediente, titular, dependencia, num_auto,
-      fecha_auto, enlace_txt, url_auto
-    }
-    url_auto es el enlace REAL extraído del PDF (no construido).
-    """
+    """Descarga el PDF de estado y devuelve (filas, pdf_bytes)."""
     try:
         res = requests.get(url_estado_pdf, headers=HEADERS, timeout=60, verify=False)
         res.raise_for_status()
-        pdf_bytes = res.content
-
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        filas_resultado = []
-
-        for page in doc:
-            # Extraer todos los enlaces de la página con su rectángulo y URI
-            links = page.get_links()  # lista de dicts con 'uri' y 'from' (rect)
-            uri_map = []  # [(rect, uri), ...]
-            for link in links:
-                if link.get("uri"):
-                    uri_map.append((fitz.Rect(link["from"]), link["uri"]))
-
-
-            # Extraer tabla como bloques de texto con posición
-            # Usamos el método de tabla de pymupdf (disponible desde v1.23)
-            try:
-                tabs = page.find_tables()
-                for tab in tabs:
-                    tabla = tab.extract()
-                    # tab.cells contiene las celdas con su rect para cruzar con links
-                    for i, fila in enumerate(tabla):
-                        if not fila or not fila[0]:
-                            continue
-
-                        expediente  = (fila[0] or "").strip()
-                        titular     = (fila[1] or "").strip() if len(fila) > 1 else ""
-                        dependencia = (fila[2] or "").strip() if len(fila) > 2 else ""
-                        num_auto    = (fila[3] or "").strip() if len(fila) > 3 else ""
-                        fecha_auto  = (fila[4] or "").strip() if len(fila) > 4 else ""
-                        enlace_txt  = (fila[5] or "").strip() if len(fila) > 5 else ""
-
-                        # Saltar encabezados
-                        if expediente.upper() in ("EXPEDIENTE", "") or \
-                           "ENLACE" in expediente.upper():
-                            continue
-
-                        # Buscar el enlace real que corresponde a la celda del enlace (col 5)
-                        url_auto = None
-                        if tab.cells and i < len(tab.cells):
-                            try:
-                                # Obtener rect de la celda de enlace (columna 5)
-                                celda_rect = tab.cells[i][5] if len(tab.cells[i]) > 5 else None
-                                if celda_rect:
-                                    celda_fitz = fitz.Rect(celda_rect)
-                                    for (link_rect, uri) in uri_map:
-                                        # Si el link está dentro del rect de la celda
-                                        if celda_fitz.intersects(link_rect):
-                                            url_auto = uri
-                                            break
-                            except Exception:
-                                pass
-
-                        # Fallback: buscar por enlace_txt entre todos los links de la página
-                        if not url_auto and enlace_txt:
-                            for (_, uri) in uri_map:
-                                if enlace_txt.replace(" ", "_") in uri or \
-                                   enlace_txt.replace(" ", "%20") in uri:
-                                    url_auto = uri
-                                    break
-
-                        # Último fallback: construir URL por patrón conocido
-                        if not url_auto and enlace_txt and \
-                           enlace_txt.upper() not in ("ENLACE PARA DESCARGAR AUTO -E INFORME SI APLICA-*", ""):
-                            import re
-                            nombre = re.sub(r"[\s\xa0\u00a0]+", "_", enlace_txt.strip()).strip("_")
-                            if not nombre.lower().endswith(".pdf"):
-                                nombre += ".pdf"
-                            url_auto = f"{BLOB_BASE}/doc_documentos_anm/{nombre}"
-                            print(f"    AVISO: URL construida por patrón para {enlace_txt}")
-
-                        filas_resultado.append({
-                            "expediente":  expediente,
-                            "titular":     titular,
-                            "dependencia": dependencia,
-                            "num_auto":    num_auto,
-                            "fecha_auto":  fecha_auto,
-                            "enlace_txt":  enlace_txt,
-                            "url_auto":    url_auto,
-                        })
-
-            except Exception as e:
-                print(f"  AVISO: find_tables falló en página {page.number}: {e} — intentando extracción por texto")
-                # Fallback: extraer texto plano y parsear manualmente
-                texto = page.get_text("text")
-                for linea in texto.split("\n"):
-                    linea = linea.strip()
-                    if not linea:
-                        continue
-                    partes = [p.strip() for p in linea.split("|")]
-                    if len(partes) >= 5:
-                        filas_resultado.append({
-                            "expediente":  partes[0],
-                            "titular":     partes[1] if len(partes) > 1 else "",
-                            "dependencia": partes[2] if len(partes) > 2 else "",
-                            "num_auto":    partes[3] if len(partes) > 3 else "",
-                            "fecha_auto":  partes[4] if len(partes) > 4 else "",
-                            "enlace_txt":  partes[5] if len(partes) > 5 else "",
-                            "url_auto":    None,
-                        })
-
-        doc.close()
-        print(f"  Filas extraídas del PDF de estado: {len(filas_resultado)}")
-        return filas_resultado, pdf_bytes
-
+        filas = extraer_filas_estado(res.content)
+        print(f"  Filas extraídas del PDF de estado: {len(filas)}")
+        return filas, res.content
     except Exception as e:
         print(f"  ERROR parseando PDF de estado {url_estado_pdf}: {e}")
         return [], None
@@ -336,7 +367,8 @@ def descargar_auto_pdf(url_auto, titulo, num_auto):
             print(f"    AVISO: Respuesta de auto no parece PDF (Content-Type: {content_type})")
             return None, None
         fecha = datetime.now().strftime("%Y%m%d")
-        nombre = f"ANM_{titulo.replace('/', '-')}_{num_auto}_{fecha}.pdf"
+        seguro = lambda s: re.sub(r"[^A-Za-z0-9._-]+", "_", str(s)).strip("_")
+        nombre = f"ANM_{seguro(titulo)}_{seguro(num_auto)}_{fecha}.pdf"
         print(f"    ✅ Auto descargado: {nombre} ({len(res.content):,} bytes)")
         return res.content, nombre
     except Exception as e:
