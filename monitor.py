@@ -77,7 +77,7 @@ def get_filas_anm():
     filas = []
     page = 1
 
-    DIAS_ATRAS = 10        # Cuántos días hacia atrás revisar
+    DIAS_ATRAS = 30        # Cuántos días hacia atrás revisar
     MAX_PAGES_TOPE = 40    # Tope de seguridad (la ANM tiene miles de páginas)
     limite = datetime.now() - timedelta(days=DIAS_ATRAS)
     fechas_vistas = []
