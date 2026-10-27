@@ -9,8 +9,9 @@ from email.mime.application import MIMEApplication
 import json
 import os
 import hashlib
+import re
 import io
-from datetime import datetime
+from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -76,9 +77,12 @@ def get_filas_anm():
     filas = []
     page = 1
 
-    MAX_PAGES = 5  # Solo leer las primeras 5 páginas (notificaciones recientes)
+    DIAS_ATRAS = 10        # Cuántos días hacia atrás revisar
+    MAX_PAGES_TOPE = 40    # Tope de seguridad (la ANM tiene miles de páginas)
+    limite = datetime.now() - timedelta(days=DIAS_ATRAS)
+    fechas_vistas = []
 
-    while page <= MAX_PAGES:
+    while page <= MAX_PAGES_TOPE:
         url = f"{URL_ANM}?page={page}" if page > 1 else URL_ANM
         try:
             res = requests.get(url, headers=HEADERS, timeout=30, verify=False)
@@ -117,6 +121,21 @@ def get_filas_anm():
             print(f"  Página {page}: {len(filas_pagina)} filas")
             filas.extend(filas_pagina)
 
+            # Fechas de publicación de esta página (primera celda: AAAA-MM-DD)
+            fechas_pagina = []
+            for fp in filas_pagina:
+                m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", fp["texto"])
+                if m:
+                    try:
+                        fechas_pagina.append(datetime.strptime(m.group(1), "%Y-%m-%d"))
+                    except ValueError:
+                        pass
+            fechas_vistas.extend(fechas_pagina)
+
+            # Si toda la página ya es más vieja que el límite, no seguir
+            if fechas_pagina and max(fechas_pagina) < limite:
+                break
+
             # Verificar si hay enlace a página siguiente
             siguiente = soup.find("a", {"title": "Ir a la página siguiente"}) or \
                         soup.find("a", rel="next") or \
@@ -130,6 +149,10 @@ def get_filas_anm():
             print(f"  ERROR consultando ANM página {page}: {e}")
             break
 
+    if fechas_vistas:
+        print(f"  Cobertura: del {min(fechas_vistas).strftime('%Y-%m-%d')} al {max(fechas_vistas).strftime('%Y-%m-%d')}")
+    else:
+        print("  AVISO: no se pudieron leer fechas de publicación")
     print(f"  Total filas obtenidas de ANM: {len(filas)} ({page} página(s))")
     return filas
 
@@ -323,10 +346,24 @@ def descargar_auto_pdf(url_auto, titulo, num_auto):
 # ══════════════════════════════════════════════════
 # FLUJO COMPLETO — 3 pasos integrados
 # ══════════════════════════════════════════════════
-def buscar_titulos_completo():
+def _hallazgo_minimo(titulo, fila, url_estado, motivo):
+    """Aviso de respaldo: el título está en la ANM pero no se pudo leer el detalle del PDF."""
+    uid = hashlib.md5((titulo + fila["texto"]).encode()).hexdigest()
+    return {
+        "uid": uid, "titulo": titulo,
+        "titular": f"(detalle no disponible: {motivo})",
+        "dependencia": "", "num_auto": "", "fecha_auto": "",
+        "url_estado_pdf": url_estado, "url_auto": None,
+        "pdf_auto_bytes": None, "pdf_auto_nombre": None,
+        "detalle_raw": fila["texto"][:200],
+    }
+
+def buscar_titulos_completo(seen=None):
     """
-    Retorna lista de hallazgos nuevos con todos sus datos y PDFs.
+    Retorna lista de hallazgos con todos sus datos y PDFs.
+    Si se pasa `seen`, no descarga los PDFs de lo ya notificado.
     """
+    seen = seen or set()
     filas_anm = get_filas_anm()
     if not filas_anm:
         print("  ERROR: No se obtuvieron filas de la ANM")
@@ -366,6 +403,8 @@ def buscar_titulos_completo():
         url_estado_real = resolver_url_pdf_estado(url_estado)
         if not url_estado_real:
             print(f"  AVISO: No se pudo resolver URL de estado para {titulos_en_fila}")
+            for titulo in titulos_en_fila:
+                hallazgos.append(_hallazgo_minimo(titulo, fila, url_estado, "no se abrió el PDF de estado"))
             continue
 
         # Procesar PDF de estado (cachear para no descargarlo varias veces)
@@ -377,7 +416,11 @@ def buscar_titulos_completo():
 
         if not filas_pdf:
             print(f"  AVISO: PDF de estado vacío o no parseable: {url_estado_real}")
+            for titulo in titulos_en_fila:
+                hallazgos.append(_hallazgo_minimo(titulo, fila, url_estado_real, "no se pudo leer la tabla del PDF"))
             continue
+
+        titulos_hallados_pdf = set()
 
         # Buscar nuestros títulos dentro del PDF de estado
         for fila_pdf in filas_pdf:
@@ -394,10 +437,15 @@ def buscar_titulos_completo():
                 continue
 
             for titulo in titulos_match:
+                titulos_hallados_pdf.add(titulo)
                 # UID basado en título + número de auto + fecha (estable entre corridas)
                 uid = hashlib.md5(
                     (titulo + fila_pdf["num_auto"] + fila_pdf["fecha_auto"]).encode()
                 ).hexdigest()
+
+                # Ya notificado: no descargar de nuevo
+                if uid in seen:
+                    continue
 
                 # Paso 3: descargar PDF del auto
                 pdf_auto_bytes, pdf_auto_nombre = descargar_auto_pdf(
@@ -419,7 +467,17 @@ def buscar_titulos_completo():
                     "detalle_raw":     f"{fila_pdf['dependencia']} · Auto {fila_pdf['num_auto']} · {fila_pdf['fecha_auto']}"
                 })
 
-    return hallazgos
+        # Título presente en la fila de la ANM pero ausente en lo leído del PDF → avisar igual
+        for titulo in titulos_en_fila:
+            if titulo not in titulos_hallados_pdf:
+                print(f"  AVISO: {titulo} está en la ANM pero no apareció en el PDF leído")
+                hallazgos.append(_hallazgo_minimo(titulo, fila, url_estado_real, "no apareció al leer el PDF"))
+
+    # Quitar duplicados por uid
+    unicos = {}
+    for h in hallazgos:
+        unicos.setdefault(h["uid"], h)
+    return list(unicos.values())
 
 # ══════════════════════════════════════════════════
 # ENVIAR CORREO CON PDF(s) ADJUNTOS
@@ -578,7 +636,7 @@ def main():
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M')}] Consultando ANM...")
     seen = load_seen()
 
-    hallazgos = buscar_titulos_completo()
+    hallazgos = buscar_titulos_completo(seen)
     print(f"Total hallazgos: {len(hallazgos)}")
 
     nuevos = [h for h in hallazgos if h["uid"] not in seen]
@@ -587,10 +645,14 @@ def main():
         print(f"🔔 {len(nuevos)} notificación(es) nueva(s):")
         for n in nuevos:
             print(f"  - {n['titulo']} | Auto {n['num_auto']} | {n['fecha_auto']}")
-        if enviar_correo(nuevos):
-            for n in nuevos:
-                seen.add(n["uid"])
-            save_seen(seen)
+        # Lotes de 5 para no superar el límite de adjuntos de Gmail (25 MB)
+        TAM_LOTE = 5
+        for i in range(0, len(nuevos), TAM_LOTE):
+            lote = nuevos[i:i + TAM_LOTE]
+            if enviar_correo(lote):
+                for n in lote:
+                    seen.add(n["uid"])
+                save_seen(seen)
     else:
         print("✅ Sin notificaciones nuevas")
 
